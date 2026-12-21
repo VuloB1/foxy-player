@@ -11,6 +11,7 @@ mod prefs;
 mod thumbs;
 mod tools;
 mod trace;
+mod update;
 mod ui;
 mod video_host;
 mod win;

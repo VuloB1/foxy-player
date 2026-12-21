@@ -11,6 +11,7 @@ use crate::{
     player::{Player, Status, TrackKind},
     prefs::{self, Pref, Preferences},
     tools::{self, ToolEvent},
+    update::{self, UpdateEvent},
     trace,
     video_host::VideoHost,
     win,
@@ -84,6 +85,8 @@ pub struct PlayerView {
     pending_url: Option<Instant>,
     // Enlace que espera a que termine la descarga de yt-dlp / Deno
     waiting_for_tools: Option<String>,
+    // (versión, url, sha256) de la actualización disponible, si la hay
+    update_available: Option<(String, String, Option<String>)>,
 }
 
 impl Host for PlayerView {
@@ -163,7 +166,9 @@ impl PlayerView {
             eof_handled: None,
             pending_url: None,
             waiting_for_tools: None,
+            update_available: None,
         };
+        update::check_in_background(false);
         if let Some(file) = initial_file {
             view.open_file(&file);
         }
@@ -247,6 +252,31 @@ impl PlayerView {
                 ToolEvent::Failed(m) => {
                     self.waiting_for_tools = None;
                     self.player.osd(&format!("Error: {m}"));
+                }
+            }
+        }
+
+        // Actualizaciones de Foxy Player desde GitHub
+        for event in update::take_events() {
+            match event {
+                UpdateEvent::Available { version, url, digest } => {
+                    let msg = format!("Foxy Player {version} disponible: Ayuda > Instalar actualizaci\u{00f3}n");
+                    self.update_available = Some((version, url, digest));
+                    self.player.osd(&msg);
+                }
+                UpdateEvent::UpToDate(manual) => {
+                    if manual {
+                        self.player.osd("Foxy Player ya est\u{00e1} en su \u{00fa}ltima versi\u{00f3}n");
+                    }
+                }
+                UpdateEvent::Ready(path) => {
+                    let _ = std::process::Command::new(&path).spawn();
+                    self.shutdown(window.window_bounds());
+                }
+                UpdateEvent::Failed(m, avisar) => {
+                    if avisar {
+                        self.player.osd(&format!("Error: {m}"));
+                    }
                 }
             }
         }
@@ -409,6 +439,15 @@ impl PlayerView {
             cmd::UPDATE_YTDLP => {
                 p.osd("Actualizando yt-dlp...");
                 tools::update_in_background();
+            }
+            cmd::CHECK_UPDATE => {
+                if let Some((v, url, digest)) = self.update_available.clone() {
+                    p.osd(&format!("Descargando Foxy Player {v}..."));
+                    update::install_in_background(&v, &url, digest.as_deref());
+                } else {
+                    p.osd("Buscando actualizaciones...");
+                    update::check_in_background(true);
+                }
             }
             cmd::ABOUT => p.osd(&format!("Foxy Player {} · Rust + GPUI + mpv", env!("CARGO_PKG_VERSION"))),
             cmd::CLEAR_RECENT => {
@@ -855,6 +894,13 @@ impl PlayerView {
             ],
             _ => vec![
                 Item::cmd(cmd::UPDATE_YTDLP, "Actualizar yt-dlp (enlaces)"),
+                Item::cmd(
+                    cmd::CHECK_UPDATE,
+                    match &self.update_available {
+                        Some((v, _, _)) => format!("Instalar Foxy Player {v}..."),
+                        None => "Buscar actualizaciones...".to_string(),
+                    },
+                ),
                 Item::Sep,
                 Item::cmd(cmd::ABOUT, "Acerca de Foxy Player..."),
             ],

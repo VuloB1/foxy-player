@@ -83,6 +83,7 @@ pub mod cmd {
     pub const JUMP_BACK_BIG: u32 = 35;
     pub const ABOUT: u32 = 40;
     pub const UPDATE_YTDLP: u32 = 41;
+    pub const CHECK_UPDATE: u32 = 44;
     pub const GO_LIVE: u32 = 42;
     pub const RELOAD_STREAM: u32 = 43;
     pub const VOL_UP: u32 = 50;

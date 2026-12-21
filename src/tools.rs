@@ -97,7 +97,7 @@ fn quiet(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-fn run(cmd: &mut Command) -> Result<String, String> {
+pub(crate) fn run(cmd: &mut Command) -> Result<String, String> {
     let out = quiet(cmd).output().map_err(|e| e.to_string())?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -108,7 +108,7 @@ fn run(cmd: &mut Command) -> Result<String, String> {
 }
 
 /// Descarga un archivo con curl.exe (incluido en Windows 10 y 11).
-fn download(url: &str, dest: &Path) -> Result<(), String> {
+pub(crate) fn download(url: &str, dest: &Path) -> Result<(), String> {
     let tmp = dest.with_extension("part");
     run(Command::new("curl.exe").args(["-L", "--fail", "--silent", "--show-error", "-o"]).arg(&tmp).arg(url))
         .map_err(|e| format!("no se pudo descargar ({e})"))?;
