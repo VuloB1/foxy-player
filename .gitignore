@@ -1,0 +1,6 @@
+target/
+libmpv/*
+!libmpv/.gitkeep
+
+dist/
+/libmpv-2.dll

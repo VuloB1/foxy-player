@@ -1,0 +1,4 @@
+# Incluye el runtime de C dentro del .exe: así no hace falta instalar el
+# "Visual C++ Redistributable" en el PC donde se instale Foxy Player.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

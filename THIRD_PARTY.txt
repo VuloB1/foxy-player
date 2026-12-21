@@ -1,0 +1,25 @@
+Foxy Player usa los siguientes componentes de terceros:
+
+mpv / libmpv (libmpv-2.dll)
+  Motor de reproducción. Licencia GPL-2.0 o posterior (algunas partes LGPL-2.1+).
+  Código fuente: https://github.com/mpv-player/mpv
+  Compilación para Windows: https://github.com/shinchiro/mpv-winbuild-cmake
+
+FFmpeg, libplacebo, libass y otras bibliotecas incluidas dentro de libmpv-2.dll
+  Licencias LGPL/GPL según cada proyecto. Ver los enlaces anteriores.
+
+Anime4K (shaders incluidos en el programa)
+  Licencia MIT. https://github.com/bloc97/Anime4K (ver shaders\LICENSE-Anime4K.txt)
+
+AMD FidelityFX Super Resolution 1.0 (algoritmo RCAS de nitidez)
+  Licencia MIT. https://github.com/GPUOpen-Effects/FidelityFX-FSR
+  Foxy Player incluye su propia implementación del algoritmo como shader de mpv.
+
+Deno (deno.exe, motor de JavaScript que yt-dlp usa para YouTube)
+  Licencia MIT. https://github.com/denoland/deno
+
+yt-dlp (yt-dlp.exe, para reproducir enlaces)
+  Licencia Unlicense (dominio público). https://github.com/yt-dlp/yt-dlp
+
+GPUI (interfaz gráfica, del editor Zed)
+  Licencia Apache-2.0. https://github.com/zed-industries/zed
