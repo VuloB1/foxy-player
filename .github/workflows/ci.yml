@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Preparar libmpv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $rel = Invoke-RestMethod -Headers @{ "User-Agent" = "FoxyPlayer-CI" } https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest
+          $asset = $rel.assets | Where-Object { $_.name -like "mpv-dev-x86_64-v3-*.7z" } | Select-Object -First 1
+          if (-not $asset) { throw "No encontré mpv-dev x86_64-v3 en el último release de shinchiro." }
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile mpv-dev.7z -UseBasicParsing
+          & "C:\Program Files\7-Zip\7z.exe" x mpv-dev.7z -ompv-dev -y | Out-Null
+          $dll = Get-ChildItem -Path mpv-dev -Recurse -Filter libmpv-2.dll | Select-Object -First 1
+          if (-not $dll) { throw "El paquete mpv-dev no trae libmpv-2.dll." }
+          Copy-Item $dll.FullName libmpv\libmpv-2.dll
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" && powershell -ExecutionPolicy Bypass -File scripts\generar-mpv-lib.ps1"
+          if (-not (Test-Path libmpv\mpv.lib)) { throw "No se pudo generar libmpv\mpv.lib." }
+
+      - name: Tests
+        run: cargo test

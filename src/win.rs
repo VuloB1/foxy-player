@@ -17,7 +17,7 @@ mod imp {
     use windows_sys::Win32::{
         Foundation::{HWND, RECT},
         Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow},
-        UI::WindowsAndMessaging::*,
+        UI::{Input::KeyboardAndMouse::GetDoubleClickTime, WindowsAndMessaging::*},
     };
 
     /// Posición y tamaño de la ventana antes de entrar al mini reproductor.
@@ -89,6 +89,21 @@ mod imp {
         }
         // 0 o "una pantalla por clic" (u32::MAX): usamos el valor por defecto
         if lines == 0 || lines > 100 { 3.0 } else { lines as f32 }
+    }
+
+    /// Tiempo de doble clic configurado en Windows.
+    pub fn double_click_time() -> std::time::Duration {
+        let ms = unsafe { GetDoubleClickTime() };
+        std::time::Duration::from_millis(ms.max(1) as u64)
+    }
+
+    /// Cuadro de error de Windows (en release no hay consola).
+    pub fn error_box(title: &str, text: &str) {
+        let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+        let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        unsafe {
+            MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+        }
     }
 
     /// Oculta la ventana de inmediato (para que cerrar se sienta instantáneo).
@@ -291,6 +306,12 @@ mod imp {
     pub fn set_cursor_visible(_visible: bool) {}
     pub fn wheel_scroll_lines() -> f32 {
         3.0
+    }
+    pub fn double_click_time() -> std::time::Duration {
+        std::time::Duration::from_millis(500)
+    }
+    pub fn error_box(title: &str, text: &str) {
+        eprintln!("{title}: {text}");
     }
     pub fn hide_window(_hwnd: isize) {}
     pub fn set_topmost(_hwnd: isize, _on: bool) {}

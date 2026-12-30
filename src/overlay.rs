@@ -4,7 +4,7 @@
 
 use crate::{
     controls::{self, ControlState, Host, color},
-    player::Player,
+    player::{Player, Status},
     ui::PlayerView,
 };
 use gpui::{Context, Window, WindowHandle, div, prelude::*, rgb, rgba};
@@ -15,6 +15,7 @@ pub const OVERLAY_H: f32 = controls::SEEK_H + controls::TOOLBAR_H + 2.0;
 pub struct Overlay {
     main: WindowHandle<PlayerView>,
     state: ControlState,
+    last_ui: Option<Status>,
 }
 
 impl Overlay {
@@ -22,13 +23,20 @@ impl Overlay {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let alive = this.update(cx, |this, cx| {
+                    let st = this.state.player.status();
+                    if this.last_ui.as_ref().is_none_or(|prev| st.ui_differs(prev)) {
+                        this.last_ui = Some(st);
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
                     break;
                 }
             }
         })
         .detach();
-        Self { main, state: ControlState::new(player) }
+        Self { main, state: ControlState::new(player), last_ui: None }
     }
 }
 
@@ -47,7 +55,11 @@ impl Host for Overlay {
 
 impl Render for Overlay {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = self.state.player.status();
+        let st = if self.state.seeking() {
+            self.last_ui.clone().unwrap_or_else(|| self.state.player.status())
+        } else {
+            self.state.player.status()
+        };
         let bar = controls::controls_bar(&self.state, &st, true, true, rgba(0x1b1b1be6), cx);
         let root = div().size_full().flex().flex_col().justify_end().text_color(rgb(color::TEXT)).text_sm().child(bar);
         controls::with_drag(root, cx)

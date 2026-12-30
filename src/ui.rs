@@ -20,11 +20,12 @@ use gpui::{
     Bounds, Context, Div, ExternalPaths, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, Pixels, Point, ScrollDelta, ScrollEvent, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, canvas, div,
-    point, prelude::*, px, rgb, size,
+    img, point, prelude::*, px, rgb, size, uniform_list, Image, ImageFormat,
 };
 use std::{
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -41,6 +42,14 @@ const CURSOR_HIDE: Duration = Duration::from_secs(2);
 const SHARP_PRESETS: [u8; 5] = [0, 25, 50, 75, 100];
 
 const MENU_TITLES: [&str; 6] = ["Archivo", "Ver", "Reproducir", "Imagen", "Navegar", "Ayuda"];
+
+fn idle_logo() -> Arc<Image> {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        Arc::new(Image::from_bytes(ImageFormat::Png, include_bytes!("../assets/idle.png").to_vec()))
+    })
+    .clone()
+}
 const ASPECTS: [(&str, &str); 5] =
     [("Automática", "no"), ("16:9", "16:9"), ("4:3", "4:3"), ("21:9", "21:9"), ("2.35:1", "2.35:1")];
 
@@ -86,7 +95,14 @@ pub struct PlayerView {
     // Enlace que espera a que termine la descarga de yt-dlp / Deno
     waiting_for_tools: Option<String>,
     // (versión, url, sha256) de la actualización disponible, si la hay
-    update_available: Option<(String, String, Option<String>)>,
+    update_available: Option<(String, String, String)>,
+    /// Último estado ya dibujado; si no cambió, el reloj no pide otro frame
+    last_ui: Option<Status>,
+    last_playlist_len: usize,
+    /// Clic simple: se pausa recién cuando vence el doble clic
+    click_seq: u32,
+    /// Volumen/silencio pendientes de guardar
+    audio_dirty_at: Option<Instant>,
 }
 
 impl Host for PlayerView {
@@ -116,8 +132,9 @@ impl PlayerView {
             loop {
                 cx.background_executor().timer(Duration::from_millis(100)).await;
                 let alive = this.update_in(cx, |this, window, cx| {
-                    this.tick(window, cx);
-                    cx.notify();
+                    if this.tick(window, cx) {
+                        cx.notify();
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -167,6 +184,10 @@ impl PlayerView {
             pending_url: None,
             waiting_for_tools: None,
             update_available: None,
+            last_ui: None,
+            last_playlist_len: 0,
+            click_seq: 0,
+            audio_dirty_at: None,
         };
         update::check_in_background(false);
         if let Some(file) = initial_file {
@@ -186,6 +207,7 @@ impl PlayerView {
         let st = self.player.status();
         self.config.volume = st.volume;
         self.config.muted = st.muted;
+        self.audio_dirty_at = None;
         self.config.save();
         self.player.cleanup();
         trace::mark("Saliendo");
@@ -193,10 +215,27 @@ impl PlayerView {
     }
 
     fn open_file(&mut self, path: &Path) {
+        let name = path.to_string_lossy();
+        if files::is_url(&name) {
+            self.open_media_url(&name);
+            return;
+        }
         self.player.open(path);
         self.eof_handled = None;
-        self.config.add_recent(&path.to_string_lossy());
+        self.config.add_recent(&name);
         self.config.save();
+    }
+
+    /// Abre un enlace; si faltan yt-dlp o Deno, los descarga y lo abre después.
+    fn open_media_url(&mut self, url: &str) {
+        let missing = !self.player.ytdlp_present() || (tools::is_youtube(url) && !tools::deno_ready());
+        if missing {
+            self.waiting_for_tools = Some(url.to_string());
+            self.player.osd("Descargando yt-dlp y Deno (solo la primera vez, unos 60 MB)...");
+            tools::download_in_background();
+            return;
+        }
+        self.start_url(url);
     }
 
     /// Recuerda posición y tamaño de la ventana (no el del mini reproductor ni el de pantalla completa).
@@ -218,8 +257,8 @@ impl PlayerView {
         changed
     }
 
-    /// Se llama 10 veces por segundo.
-    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Se llama 10 veces por segundo. Devuelve true si hay que redibujar la ventana.
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         // Cada ~2 s se guarda dónde está la ventana (así no se pierde si el programa se cierra mal)
         if self.ticks % 20 == 5 && self.remember_window(window.window_bounds()) {
             self.config.save();
@@ -291,10 +330,14 @@ impl PlayerView {
             }
         }
 
-        // Guardar volumen y silencio en cuanto cambian
+        // El volumen se anota al toque y se guarda medio segundo después del último cambio
         if (st.volume - self.config.volume).abs() > 0.5 || st.muted != self.config.muted {
             self.config.volume = st.volume;
             self.config.muted = st.muted;
+            self.audio_dirty_at = Some(Instant::now());
+        }
+        if self.audio_dirty_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(500)) {
+            self.audio_dirty_at = None;
             self.config.save();
         }
 
@@ -333,6 +376,12 @@ impl PlayerView {
         }
 
         self.refresh_playlist(&st);
+
+        let playlist_changed = self.playlist.len() != self.last_playlist_len;
+        self.last_playlist_len = self.playlist.len();
+        let ui_changed = self.last_ui.as_ref().is_none_or(|prev| st.ui_differs(prev));
+        self.last_ui = Some(st);
+        ui_changed || playlist_changed
     }
 
     fn refresh_playlist(&mut self, st: &Status) {
@@ -443,7 +492,7 @@ impl PlayerView {
             cmd::CHECK_UPDATE => {
                 if let Some((v, url, digest)) = self.update_available.clone() {
                     p.osd(&format!("Descargando Foxy Player {v}..."));
-                    update::install_in_background(&v, &url, digest.as_deref());
+                    update::install_in_background(&v, &url, &digest);
                 } else {
                     p.osd("Buscando actualizaciones...");
                     update::check_in_background(true);
@@ -630,15 +679,7 @@ impl PlayerView {
         let text = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
         let url = text.trim();
         if files::is_url(url) {
-            // yt-dlp (y Deno para YouTube) se descargan la primera vez que hacen falta
-            let missing = !self.player.ytdlp_present() || (tools::is_youtube(url) && !tools::deno_ready());
-            if missing {
-                self.waiting_for_tools = Some(url.to_string());
-                self.player.osd("Descargando yt-dlp y Deno (solo la primera vez, unos 60 MB)...");
-                tools::download_in_background();
-                return;
-            }
-            self.start_url(url);
+            self.open_media_url(url);
         } else {
             self.player.osd("Copia primero un enlace (http o https) y vuelve a intentarlo");
         }
@@ -1078,16 +1119,31 @@ impl PlayerView {
     }
 
     fn on_video_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Clic = pausa; doble clic = pantalla completa (o salir del mini reproductor)
-        self.player.toggle_pause();
-        if ev.click_count == 2 {
+        // Clic = pausa; doble clic = pantalla completa (o salir del mini reproductor).
+        // El primer clic espera el intervalo de Windows: si llega el segundo, no se toca la pausa.
+        self.click_seq = self.click_seq.wrapping_add(1);
+        if ev.click_count >= 2 {
             if self.mini.is_some() {
                 self.toggle_mini(window);
             } else {
                 window.toggle_fullscreen();
             }
+            cx.notify();
+            return;
         }
-        cx.notify();
+        let seq = self.click_seq;
+        let wait = win::double_click_time();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update_in(cx, |this, _, cx| {
+                if this.click_seq == seq {
+                    this.player.toggle_pause();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Rueda sobre el video: volumen (o adelantar con Ctrl).
@@ -1197,40 +1253,7 @@ impl PlayerView {
 
     fn playlist_panel(&self, st: &Status, cx: &mut Context<Self>) -> Div {
         let current = st.path.as_deref().and_then(|p| Path::new(p).file_name().map(|n| n.to_os_string()));
-        let mut list = div().id("playlist").flex_1().overflow_y_scroll().flex().flex_col();
-        if self.playlist.is_empty() {
-            list = list.child(
-                div().p(px(12.)).text_xs().text_color(rgb(color::DIM)).child("Abre un video para ver los archivos de su carpeta"),
-            );
-        }
-        for (i, path) in self.playlist.iter().enumerate() {
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let short: String = if name.chars().count() > 38 {
-                name.chars().take(36).collect::<String>() + "…"
-            } else {
-                name
-            };
-            let active = current.as_deref() == path.file_name();
-            let target = path.clone();
-            list = list.child(
-                div()
-                    .px(px(10.))
-                    .py(px(5.))
-                    .text_xs()
-                    .cursor_pointer()
-                    .when(active, |d| d.bg(rgb(0x24384d)).text_color(rgb(0xffffff)))
-                    .when(!active, |d| d.hover(|s| s.bg(rgb(color::HOVER))))
-                    .child(format!("{}. {short}", i + 1))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _: &MouseDownEvent, _, cx| {
-                            this.open_file(&target);
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
-        div()
+        let panel = div()
             .w(px(PLAYLIST_W))
             .h_full()
             .flex_shrink_0()
@@ -1251,12 +1274,54 @@ impl PlayerView {
                     .text_xs()
                     .text_color(rgb(color::DIM))
                     .child(format!("Lista de reproducción ({})", self.playlist.len())),
+            );
+        if self.playlist.is_empty() {
+            return panel.child(
+                div().p(px(12.)).text_xs().text_color(rgb(color::DIM)).child("Abre un video para ver los archivos de su carpeta"),
+            );
+        }
+        panel.child(
+            uniform_list(
+                "playlist",
+                self.playlist.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            let path = &this.playlist[i];
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let short: String = if name.chars().count() > 38 {
+                                name.chars().take(36).collect::<String>() + "…"
+                            } else {
+                                name
+                            };
+                            let active = current.as_deref() == path.file_name();
+                            let target = path.clone();
+                            div()
+                                .id(i)
+                                .px(px(10.))
+                                .py(px(5.))
+                                .text_xs()
+                                .cursor_pointer()
+                                .when(active, |d| d.bg(rgb(0x24384d)).text_color(rgb(0xffffff)))
+                                .when(!active, |d| d.hover(|s| s.bg(rgb(color::HOVER))))
+                                .child(format!("{}. {short}", i + 1))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                                        this.open_file(&target);
+                                        cx.notify();
+                                    }),
+                                )
+                        })
+                        .collect::<Vec<_>>()
+                }),
             )
-            .child(list)
+            .flex_1(),
+        )
     }
 
     fn statusbar(&self, st: &Status) -> Div {
-        let time = st.time_label();
+        let time = self.controls.shown_seek(st).1;
         div()
             .h(px(STATUS_H))
             .flex_shrink_0()
@@ -1276,7 +1341,11 @@ impl PlayerView {
 
 impl Render for PlayerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let st = self.player.status();
+        let st = if self.controls.seeking() {
+            self.last_ui.clone().unwrap_or_else(|| self.player.status())
+        } else {
+            self.player.status()
+        };
         self.fullscreen = window.is_fullscreen();
         if !self.fullscreen {
             self.hide_overlay(cx);
@@ -1333,7 +1402,12 @@ impl Render for PlayerView {
             .justify_center()
             .text_color(rgb(0x6f747b))
             .child(video_probe)
-            .when(!loaded, |d| d.child("Arrastra un video aquí, presiona Ctrl+O o copia un enlace y presiona Ctrl+V"))
+            .when(!loaded, |d| {
+                d.flex_col()
+                    .gap(px(16.))
+                    .child(img(idle_logo()).w(px(260.)).h(px(260.)))
+                    .child("Arrastra un video aquí, presiona Ctrl+O o copia un enlace y presiona Ctrl+V")
+            })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_video_mouse_down))
             .on_mouse_down(
                 MouseButton::Right,

@@ -101,10 +101,10 @@ impl Thumbnailer {
 
     /// Pide la miniatura del segundo `t` (con límite de frecuencia).
     pub fn request(&self, t: f64) {
-        if (t - self.last_seek.get()).abs() < 0.75 {
+        if (t - self.last_seek.get()).abs() < 0.30 {
             return;
         }
-        if self.last_seek_at.get().is_some_and(|at| at.elapsed().as_millis() < 60) {
+        if self.last_seek_at.get().is_some_and(|at| at.elapsed().as_millis() < 80) {
             return;
         }
         self.last_seek.set(t);

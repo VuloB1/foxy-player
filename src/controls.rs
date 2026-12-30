@@ -1,12 +1,19 @@
 //! Barra de controles compartida: la usa la ventana principal y también la
 //! ventana flotante que aparece en pantalla completa.
 
-use crate::player::{Player, Status};
+use crate::{
+    files::fmt_time,
+    player::{Player, Status},
+};
 use gpui::{
     Bounds, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, Rgba, Window, canvas, div, prelude::*, px, relative, rgb, rgba,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 pub const SEEK_H: f32 = 22.0;
 pub const TOOLBAR_H: f32 = 34.0;
@@ -142,19 +149,34 @@ pub enum Drag {
     Volume,
 }
 
+/// Mientras se arrastra la barra, no se busca más seguido que esto.
+const SEEK_DRAG_EVERY: Duration = Duration::from_millis(200);
+
 pub struct ControlState {
     pub player: Rc<Player>,
     drag: Option<Drag>,
     seek_rect: Rect,
     volume_rect: Rect,
+    last_seek: Option<Instant>,
+    pending_seek: Option<f64>,
+    /// Posición del mouse mientras se arrastra; la barra la sigue aunque mpv vaya atrás
+    drag_frac: Option<f64>,
 }
 
 impl ControlState {
     pub fn new(player: Rc<Player>) -> Self {
-        Self { player, drag: None, seek_rect: Rect::default(), volume_rect: Rect::default() }
+        Self {
+            player,
+            drag: None,
+            seek_rect: Rect::default(),
+            volume_rect: Rect::default(),
+            last_seek: None,
+            pending_seek: None,
+            drag_frac: None,
+        }
     }
 
-    fn apply(&self, drag: Drag, pos: Point<Pixels>) {
+    fn apply(&mut self, drag: Drag, pos: Point<Pixels>) {
         let b = match drag {
             Drag::Seek => self.seek_rect.get(),
             Drag::Volume => self.volume_rect.get(),
@@ -165,10 +187,42 @@ impl ControlState {
         }
         let f = ((f32::from(pos.x) - f32::from(b.origin.x)) / width).clamp(0.0, 1.0) as f64;
         match drag {
-            Drag::Seek => self.player.seek_fraction(f),
+            Drag::Seek => {
+                self.drag_frac = Some(f);
+                self.pending_seek = Some(f);
+                if self.last_seek.is_none_or(|t| t.elapsed() >= SEEK_DRAG_EVERY) {
+                    self.flush_seek(false);
+                }
+            }
             // El slider llega solo hasta 100 %; la amplificación es con la rueda sobre el video
             Drag::Volume => self.player.set_volume(f * 100.0, 100.0),
         }
+    }
+
+    fn flush_seek(&mut self, exact: bool) {
+        if let Some(f) = self.pending_seek.take() {
+            self.player.seek_fraction(f, exact);
+            self.last_seek = Some(Instant::now());
+        }
+    }
+
+    fn finish_drag(&mut self) {
+        if matches!(self.drag, Some(Drag::Seek)) {
+            if let Some(f) = self.drag_frac.or(self.pending_seek) {
+                self.player.seek_fraction(f, true);
+            }
+        }
+        self.pending_seek = None;
+        self.drag_frac = None;
+        self.drag = None;
+    }
+
+    pub fn shown_seek(&self, st: &Status) -> (f32, String) {
+        shown_seek(self.drag_frac, st)
+    }
+
+    pub fn seeking(&self) -> bool {
+        matches!(self.drag, Some(Drag::Seek))
     }
 
     /// Posición relativa (0..1) de `pos` sobre la barra de búsqueda.
@@ -180,8 +234,20 @@ impl ControlState {
 
     fn start(&mut self, drag: Drag, pos: Point<Pixels>) {
         self.drag = Some(drag);
+        self.last_seek = None;
+        self.pending_seek = None;
+        self.drag_frac = None;
         self.apply(drag, pos);
     }
+}
+
+fn shown_seek(drag_frac: Option<f64>, st: &Status) -> (f32, String) {
+    if let Some(f) = drag_frac.filter(|_| st.duration > 0.0) {
+        let f = f.clamp(0.0, 1.0);
+        return (f as f32, format!("{} / {}", fmt_time(f * st.duration), fmt_time(st.duration)));
+    }
+    let frac = if st.duration > 0.0 { (st.pos / st.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    (frac, st.time_label())
 }
 
 /// Lo que necesita una vista para poder mostrar la barra de controles.
@@ -250,7 +316,7 @@ pub fn controls_bar<T: Host>(
     bg: Rgba,
     cx: &mut Context<T>,
 ) -> Div {
-    let frac = if st.duration > 0.0 { (st.pos / st.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let (frac, time_label) = state.shown_seek(st);
     let vol_frac = (st.volume / 100.0).clamp(0.0, 1.0) as f32; // nunca pasa de lleno
     let boosted = st.volume > 100.5;
 
@@ -283,8 +349,12 @@ pub fn controls_bar<T: Host>(
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, drag_start(Drag::Seek, cx))
         // Tiempo bajo el mouse, mostrado sobre el video
-        .on_mouse_move(cx.listener(|this: &mut T, ev: &MouseMoveEvent, _, _| {
+        .on_mouse_move(cx.listener(|this: &mut T, ev: &MouseMoveEvent, _, cx| {
             let s = this.state();
+            if ev.pressed_button == Some(MouseButton::Left) && s.seeking() {
+                s.apply(Drag::Seek, ev.position);
+                cx.notify();
+            }
             if let Some(f) = s.seek_fraction_at(ev.position) {
                 s.player.hover_preview(Some(f));
             }
@@ -338,7 +408,7 @@ pub fn controls_bar<T: Host>(
                     .px(px(8.))
                     .text_xs()
                     .text_color(rgb(color::DIM))
-                    .child(st.time_label()),
+                    .child(time_label),
             )
         })
         .child(tool::<T>(if fullscreen { icon::WINDOWED } else { icon::FULLSCREEN }, cmd::FULLSCREEN, cx))
@@ -381,12 +451,33 @@ pub fn with_drag<T: Host>(el: Div, cx: &mut Context<T>) -> Div {
                 s.apply(drag, ev.position);
                 cx.notify();
             } else {
-                s.drag = None;
+                s.finish_drag();
             }
         }
     }))
     .on_mouse_up(
         MouseButton::Left,
-        cx.listener(|this: &mut T, _: &MouseUpEvent, _, _| this.state().drag = None),
+        cx.listener(|this: &mut T, _: &MouseUpEvent, _, cx| {
+            let s = this.state();
+            if s.drag.is_some() {
+                s.finish_drag();
+                cx.notify();
+            }
+        }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn barra_sigue_el_mouse_mientras_arrastra() {
+        let st = Status { pos: 10.0, duration: 100.0, ..Status::default() };
+        let (idle, _) = shown_seek(None, &st);
+        let (drag, label) = shown_seek(Some(0.75), &st);
+        assert!((idle - 0.10).abs() < 0.001);
+        assert!((drag - 0.75).abs() < 0.001);
+        assert_eq!(label, "01:15 / 01:40");
+    }
 }

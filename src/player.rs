@@ -5,6 +5,7 @@ use libmpv2::Mpv;
 use std::{
     cell::{Cell, RefCell},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 const OPTIONS: &[(&str, &str)] = &[
@@ -45,7 +46,7 @@ const OPTIONS: &[(&str, &str)] = &[
     ("screenshot-format", "png"),
 ];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Status {
     pub path: Option<String>,
     pub filename: Option<String>,
@@ -107,6 +108,22 @@ impl Status {
     pub fn loaded(&self) -> bool {
         self.path.is_some()
     }
+
+    /// true si la ventana tiene que redibujarse: cambió algo que se ve en la barra o el título.
+    pub fn ui_differs(&self, other: &Status) -> bool {
+        self.path != other.path
+            || self.filename != other.filename
+            || self.media_title != other.media_title
+            || (self.pos - other.pos).abs() > 0.04
+            || (self.duration - other.duration).abs() > 0.01
+            || self.paused != other.paused
+            || (self.volume - other.volume).abs() > 0.4
+            || self.muted != other.muted
+            || (self.speed - other.speed).abs() > 0.001
+            || self.info != other.info
+            || self.live != other.live
+            || (self.live_lag - other.live_lag).abs() > 0.4
+    }
 }
 
 pub struct Player {
@@ -123,6 +140,15 @@ pub struct Player {
     /// Posición (0..1) del mouse sobre la barra de búsqueda, si está encima
     hover: Cell<Option<f64>>,
     last_thumb_x: Cell<i64>,
+    /// Texto de la barra de estado; se recalcula si cambia archivo/pausa/velocidad o pasa 1 s
+    info_cache: RefCell<Option<(Option<String>, bool, u64, Instant, String)>>,
+    /// Capítulos del archivo actual: (ruta, cantidad, lista)
+    chapters_cache: RefCell<Option<(Option<String>, i64, Vec<(f64, String)>)>>,
+    /// Últimas preferencias enviadas a mpv; evita releer valores con otro formato
+    last_settings: RefCell<Vec<(&'static str, String)>>,
+    /// Ruta y duración del archivo abierto; la vista previa no las pide a mpv en cada movimiento
+    media_cache: RefCell<(Option<String>, f64)>,
+    osd_px: Cell<(i64, i64)>,
 }
 
 /// Carpeta donde está el ejecutable (ahí van los shaders y yt-dlp)
@@ -180,7 +206,7 @@ fn shader_dir() -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     for (name, source) in SHADERS {
         let path = dir.join(name);
-        let up_to_date = std::fs::metadata(&path).map(|m| m.len() == source.len() as u64).unwrap_or(false);
+        let up_to_date = std::fs::read_to_string(&path).ok().as_deref() == Some(*source);
         if !up_to_date {
             std::fs::write(&path, source)?;
         }
@@ -214,8 +240,9 @@ fn sharpen_shader(dir: &Path, percent: u8) -> std::io::Result<PathBuf> {
     // Atenuación en pasos de FSR: 100 % = 0 (máxima nitidez), 0 % = 2 (mínima)
     let attenuation = (1.0 - percent.min(100) as f64 / 100.0) * 2.0;
     let path = dir.join(format!("Foxy_RCAS_{percent}.glsl"));
-    if !path.exists() {
-        std::fs::write(&path, SHARPEN_TEMPLATE.replace("__ATT__", &format!("{attenuation:.3}")))?;
+    let source = SHARPEN_TEMPLATE.replace("__ATT__", &format!("{attenuation:.3}"));
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(source.as_str()) {
+        std::fs::write(&path, source)?;
     }
     Ok(path)
 }
@@ -237,6 +264,16 @@ fn shaders_value(anime4k: u8, sharpen: u8) -> std::io::Result<String> {
         list.push(sharpen_shader(&dir, sharpen)?.display().to_string());
     }
     Ok(list.join(";"))
+}
+
+/// Opciones cuyo valor pedido cambió respecto de lo último aplicado.
+fn changed_settings<'a>(
+    prev: &[(&'static str, String)],
+    next: &'a [(&'static str, String)],
+) -> Vec<&'a (&'static str, String)> {
+    next.iter()
+        .filter(|(k, v)| prev.iter().find(|(pk, _)| pk == k).is_none_or(|(_, pv)| pv != v))
+        .collect()
 }
 
 impl Player {
@@ -305,6 +342,11 @@ impl Player {
             thumb_failed: Cell::new(false),
             hover: Cell::new(None),
             last_thumb_x: Cell::new(i64::MIN),
+            info_cache: RefCell::new(None),
+            chapters_cache: RefCell::new(None),
+            last_settings: RefCell::new(settings),
+            media_cache: RefCell::new((None, 0.0)),
+            osd_px: Cell::new((0, 0)),
         })
     }
 
@@ -340,6 +382,7 @@ impl Player {
             st.live_lag = (cache_end - st.pos).max(0.0);
         }
         st.info = self.info(&st);
+        *self.media_cache.borrow_mut() = (st.path.clone(), st.duration);
         st
     }
 
@@ -347,6 +390,18 @@ impl Player {
         if !st.loaded() {
             return "Listo".into();
         }
+        let speed_bits = st.speed.to_bits();
+        if let Some((path, paused, speed, at, text)) = self.info_cache.borrow().as_ref() {
+            if *path == st.path && *paused == st.paused && *speed == speed_bits && at.elapsed() < Duration::from_secs(1) {
+                return text.clone();
+            }
+        }
+        let text = self.info_fresh(st);
+        *self.info_cache.borrow_mut() = Some((st.path.clone(), st.paused, speed_bits, Instant::now(), text.clone()));
+        text
+    }
+
+    fn info_fresh(&self, st: &Status) -> String {
         let m = &self.mpv;
         let mut s = String::from(if st.paused { "En pausa" } else { "Reproduciendo" });
         let hw: String = m.get_property("hwdec-current").unwrap_or_default();
@@ -435,13 +490,17 @@ impl Player {
         self.osd(&format!("{} / {}", fmt_time(t), fmt_time(st.duration)));
     }
 
-    pub fn seek_fraction(&self, f: f64) {
-        let st = self.status();
-        if !st.loaded() {
+    pub fn seek_fraction(&self, f: f64, exact: bool) {
+        let duration: f64 = self.mpv.get_property("duration").unwrap_or(0.0);
+        if duration <= 0.0 {
             return;
         }
-        self.cmd("seek", &[&format!("{:.3}", f * 100.0), "absolute-percent"]);
-        self.osd(&format!("{} / {}", fmt_time(f * st.duration), fmt_time(st.duration)));
+        // En el arrastre alcanza el fotograma clave: el seek exacto decodifica el GOP entero
+        let flags = if exact { "absolute-percent+exact" } else { "absolute-percent+keyframes" };
+        self.cmd("seek", &[&format!("{:.3}", f * 100.0), flags]);
+        if exact {
+            self.osd(&format!("{} / {}", fmt_time(f * duration), fmt_time(duration)));
+        }
     }
 
     pub fn volume(&self) -> f64 {
@@ -632,11 +691,11 @@ impl Player {
     pub fn apply_settings(&self, c: &Config) {
         // Solo se tocan las opciones que cambiaron: reasignar los shaders o el
         // decodificador por hardware reinicia el renderizado
-        for (k, v) in settings_options(c) {
-            if self.mpv.get_property::<String>(k).ok().as_deref() != Some(v.as_str()) {
-                let _ = self.mpv.set_property(k, v.as_str());
-            }
+        let next = settings_options(c);
+        for (k, v) in changed_settings(&self.last_settings.borrow(), &next) {
+            let _ = self.mpv.set_property(k, v.as_str());
         }
+        *self.last_settings.borrow_mut() = next;
         self.set_thumbnails(c.thumb_size);
     }
 
@@ -751,10 +810,6 @@ impl Player {
         self.osd(&format!("Relación de aspecto: {}", if aspect == "no" { "automática" } else { aspect }));
     }
 
-    pub fn aspect(&self) -> String {
-        self.mpv.get_property("video-aspect-override").unwrap_or_else(|_| "no".into())
-    }
-
     /// Rellena la pantalla recortando las barras negras.
     pub fn toggle_fill(&self) {
         let on = self.get_f("panscan") < 0.5;
@@ -780,8 +835,14 @@ impl Player {
 
     /// (inicio en segundos, título) de cada capítulo.
     pub fn chapters(&self) -> Vec<(f64, String)> {
+        let path: Option<String> = self.mpv.get_property("path").ok();
         let n: i64 = self.mpv.get_property("chapter-list/count").unwrap_or(0);
-        (0..n)
+        if let Some((cached_path, cached_n, list)) = self.chapters_cache.borrow().as_ref() {
+            if *cached_path == path && *cached_n == n {
+                return list.clone();
+            }
+        }
+        let list: Vec<(f64, String)> = (0..n)
             .map(|i| {
                 let t: f64 = self.mpv.get_property(&format!("chapter-list/{i}/time")).unwrap_or(0.0);
                 let title: String = self
@@ -790,7 +851,9 @@ impl Player {
                     .unwrap_or_else(|_| format!("Capítulo {}", i + 1));
                 (t, title)
             })
-            .collect()
+            .collect();
+        *self.chapters_cache.borrow_mut() = Some((path, n, list.clone()));
+        list
     }
 
     pub fn current_chapter(&self) -> i64 {
@@ -821,13 +884,17 @@ impl Player {
         }
         self.osd_fullscreen.set(fullscreen);
         self.osd_margin.set(bottom_margin);
+        self.osd_px.set((0, 0));
     }
 
     /// Muestra la miniatura y el tiempo del punto `frac` (0..1) de la barra;
     /// `None` los oculta.
     pub fn hover_preview(&self, frac: Option<f64>) {
-        let st = self.status();
-        let frac = frac.filter(|_| st.loaded() && st.duration > 0.0);
+        let (path, duration) = self.media_cache.borrow().clone();
+        let frac = frac.filter(|_| path.is_some() && duration > 0.0);
+        if frac == self.hover.get() && frac.is_some() {
+            return;
+        }
         self.hover.set(frac);
         let Some(f) = frac else {
             self.cmd("overlay-remove", &["1"]);
@@ -835,11 +902,11 @@ impl Player {
             self.last_thumb_x.set(i64::MIN);
             return;
         };
-        let t = f * st.duration;
+        let t = f * duration;
         // Miniatura solo para archivos locales
-        if st.path.as_deref().is_some_and(|p| !p.starts_with("http")) {
+        if path.as_deref().is_some_and(|p| !is_url(p)) {
             self.ensure_thumbnailer();
-            if let (Some(th), Some(path)) = (self.thumbs.borrow().as_ref(), st.path.as_deref()) {
+            if let (Some(th), Some(path)) = (self.thumbs.borrow().as_ref(), path.as_deref()) {
                 th.load(path);
                 th.request(t);
             }
@@ -850,18 +917,20 @@ impl Player {
     /// Se llama periódicamente: muestra la miniatura en cuanto el segundo mpv la termina.
     pub fn preview_tick(&self) {
         if let Some(f) = self.hover.get() {
-            let st = self.status();
-            if st.duration > 0.0 {
-                self.draw_preview(f, f * st.duration, false);
+            let duration = self.media_cache.borrow().1;
+            if duration > 0.0 {
+                self.draw_preview(f, f * duration, false);
             }
         }
     }
 
     fn draw_preview(&self, f: f64, t: f64, moved: bool) {
-        let (ow, oh): (i64, i64) = (
-            self.mpv.get_property("osd-width").unwrap_or(0),
-            self.mpv.get_property("osd-height").unwrap_or(0),
-        );
+        let (mut ow, mut oh) = self.osd_px.get();
+        if ow <= 0 || oh <= 0 {
+            ow = self.mpv.get_property("osd-width").unwrap_or(0);
+            oh = self.mpv.get_property("osd-height").unwrap_or(0);
+            self.osd_px.set((ow, oh));
+        }
         if ow <= 0 || oh <= 0 {
             return;
         }
@@ -915,4 +984,21 @@ impl Player {
 /// Carpeta de capturas: Imágenes\Foxy Player
 fn screenshot_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join("Pictures").join("Foxy Player"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solo_reaplica_preferencias_cambiadas() {
+        let prev = vec![("hwdec", "auto-safe".into()), ("sub-scale", "1".into())];
+        let same = vec![("hwdec", "auto-safe".into()), ("sub-scale", "1".into())];
+        assert!(changed_settings(&prev, &same).is_empty());
+        let next = vec![("hwdec", "auto-safe".into()), ("sub-scale", "1.25".into())];
+        let changed = changed_settings(&prev, &next);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, "sub-scale");
+        assert_eq!(changed[0].1, "1.25");
+    }
 }

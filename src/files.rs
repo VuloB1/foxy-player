@@ -26,7 +26,7 @@ pub fn folder_list(dir: &Path) -> Vec<PathBuf> {
 pub fn sibling(current: &Path, forward: bool) -> Option<PathBuf> {
     let name = current.file_name()?;
     let list = folder_list(current.parent()?);
-    let i = list.iter().position(|p| p.file_name() == Some(name))?;
+    let i = list.iter().position(|p| p.file_name().is_some_and(|n| names_eq(n, name)))?;
     let j = if forward { i + 1 } else { i.checked_sub(1)? };
     list.get(j).cloned()
 }
@@ -48,4 +48,40 @@ pub fn is_subtitle(p: &Path) -> bool {
 pub fn is_url(s: &str) -> bool {
     let s = s.trim().to_ascii_lowercase();
     s.starts_with("http://") || s.starts_with("https://")
+}
+
+fn names_eq(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn sibling_ignora_mayusculas_y_respeta_el_orden() {
+        let dir = std::env::temp_dir().join(format!("foxy-files-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("b.mkv"), []).unwrap();
+        fs::write(dir.join("A.mp4"), []).unwrap();
+        fs::write(dir.join("c.txt"), []).unwrap();
+        fs::write(dir.join("C.mkv"), []).unwrap();
+        let current = dir.join("a.mp4");
+        assert_eq!(sibling(&current, true).unwrap().file_name().unwrap(), "b.mkv");
+        assert_eq!(sibling(&dir.join("C.mkv"), true), None);
+        assert_eq!(sibling(&dir.join("b.mkv"), false).unwrap().file_name().unwrap(), "A.mp4");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tiempo_y_enlaces() {
+        assert_eq!(fmt_time(75.9), "01:15");
+        assert_eq!(fmt_time(3661.0), "1:01:01");
+        assert!(is_url(" HTTPS://youtu.be/x "));
+        assert!(!is_url("C:\\video.mkv"));
+        assert!(is_media(Path::new("Clip.MKV")));
+        assert!(is_subtitle(Path::new("sub.ASS")));
+    }
 }

@@ -1,6 +1,9 @@
 //! Configuración persistente en %APPDATA%\Foxy Player\config.txt
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const MAX_RECENT: usize = 10;
 
@@ -65,8 +68,11 @@ fn path() -> Option<PathBuf> {
 
 impl Config {
     pub fn load() -> Self {
+        path().and_then(|p| read_config(&p)).map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+
+    fn parse(text: &str) -> Self {
         let mut c = Self::default();
-        let Some(text) = path().and_then(|p| fs::read_to_string(p).ok()) else { return c };
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else { continue };
             let v = value.trim();
@@ -95,7 +101,12 @@ impl Config {
                 "window_maximized" => c.window_maximized = flag,
                 "live_low_latency" => c.live_low_latency = flag,
                 "thumb_size" => c.thumb_size = v.parse().unwrap_or(1).min(3),
-                "recent" => c.recent.push(value.to_string()),
+                "recent" => {
+                    let r = v.to_string();
+                    if !r.is_empty() {
+                        c.recent.push(r);
+                    }
+                }
                 _ => {}
             }
         }
@@ -103,11 +114,7 @@ impl Config {
         c
     }
 
-    pub fn save(&self) {
-        let Some(p) = path() else { return };
-        if let Some(dir) = p.parent() {
-            let _ = fs::create_dir_all(dir);
-        }
+    fn serialize(&self) -> String {
         let mut s = format!(
             "volume={}\nmuted={}\nshow_status={}\nshow_playlist={}\nauto_next={}\non_top={}\n\
              audio_lang={}\nsub_lang={}\nsub_scale={}\nsmooth={}\nanime4k={}\nnormalize={}\nhwdec={}\nthumb_size={}\nlive_low_latency={}\n",
@@ -134,12 +141,85 @@ impl Config {
         for r in &self.recent {
             s.push_str(&format!("recent={r}\n"));
         }
-        let _ = fs::write(p, s);
+        s
+    }
+
+    pub fn save(&self) {
+        let Some(p) = path() else { return };
+        if let Some(dir) = p.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = write_atomic(&p, &self.serialize());
     }
 
     pub fn add_recent(&mut self, path: &str) {
         self.recent.retain(|r| r != path);
         self.recent.insert(0, path.to_string());
         self.recent.truncate(MAX_RECENT);
+    }
+}
+
+fn read_config(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().or_else(|| fs::read_to_string(path.with_extension("txt.tmp")).ok())
+}
+
+/// Escribe a un temporal y lo reemplaza, para no dejar `config.txt` a medias si se corta la luz.
+fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("txt.tmp");
+    fs::write(&tmp, contents)?;
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            fs::rename(&tmp, path)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escribe_config_sin_dejar_el_archivo_a_medias() {
+        let dir = std::env::temp_dir().join(format!("foxy-config-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("config.txt");
+        write_atomic(&path, "volume=40\n").unwrap();
+        write_atomic(&path, "volume=55\n").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "volume=55\n");
+        assert!(!path.with_extension("txt.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parsea_y_vuelve_a_escribir_la_config() {
+        let text = "volume=40\nmuted=true\nanime4k=9\nsharpen=150\nthumb_size=8\nwindow=10,20,800,600\nwindow_maximized=true\nrecent=C:\\a.mkv\nrecent=C:\\b.mkv\nbasura\n";
+        let c = Config::parse(text);
+        assert_eq!(c.volume, 40.0);
+        assert!(c.muted);
+        assert_eq!(c.anime4k, 2);
+        assert_eq!(c.sharpen, 100);
+        assert_eq!(c.thumb_size, 3);
+        assert_eq!(c.window, Some((10.0, 20.0, 800.0, 600.0)));
+        assert!(c.window_maximized);
+        assert_eq!(c.recent, vec!["C:\\a.mkv", "C:\\b.mkv"]);
+        let again = Config::parse(&c.serialize());
+        assert_eq!(again.volume, 40.0);
+        assert_eq!(again.recent, c.recent);
+        assert_eq!(again.window, c.window);
+    }
+
+    #[test]
+    fn recientes_no_pasan_de_diez() {
+        let mut c = Config::default();
+        for i in 0..12 {
+            c.add_recent(&format!("v{i}.mkv"));
+        }
+        assert_eq!(c.recent.len(), 10);
+        assert_eq!(c.recent[0], "v11.mkv");
+        c.add_recent("v5.mkv");
+        assert_eq!(c.recent[0], "v5.mkv");
+        assert_eq!(c.recent.iter().filter(|r| *r == "v5.mkv").count(), 1);
     }
 }

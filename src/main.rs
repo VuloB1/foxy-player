@@ -16,7 +16,7 @@ mod ui;
 mod video_host;
 mod win;
 
-use gpui::{App, Bounds, Pixels, PlatformDisplay, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
+use gpui::{App, Bounds, Pixels, TitlebarOptions, WindowBounds, WindowOptions, point, prelude::*, px, size};
 use gpui_platform::application;
 use std::{path::PathBuf, rc::Rc};
 
@@ -57,7 +57,19 @@ fn main() {
                 let hwnd = win::window_hwnd(window);
                 let host = video_host::VideoHost::new(hwnd);
                 trace::mark("ventana creada, configuración cargada");
-                let player = Rc::new(player::Player::new(host.wid(), &config).expect("No se pudo iniciar libmpv"));
+                let player = match player::Player::new(host.wid(), &config) {
+                    Ok(p) => Rc::new(p),
+                    Err(e) => {
+                        win::error_box(
+                            "Foxy Player",
+                            &format!(
+                                "No se pudo iniciar el reproductor.\n\n{e}\n\n\
+                                 Comprueba que libmpv-2.dll esté junto a foxy-player.exe, o reinstala Foxy Player."
+                            ),
+                        );
+                        std::process::exit(1);
+                    }
+                };
                 trace::mark("mpv iniciado");
                 cx.new(|cx| ui::PlayerView::new(player, host, hwnd, initial_file, config, window, cx))
             },

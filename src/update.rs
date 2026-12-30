@@ -7,8 +7,7 @@
 //! CloseApplications=yes, y la UI sale justo después de lanzarlo).
 
 use std::{
-    path::{Path, PathBuf},
-    process::Command,
+    path::PathBuf,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -19,7 +18,7 @@ use crate::tools;
 
 pub enum UpdateEvent {
     /// Hay una versión más nueva lista para descargar e instalar
-    Available { version: String, url: String, digest: Option<String> },
+    Available { version: String, url: String, digest: String },
     /// No hay nada más nuevo (el bool: fue una búsqueda manual del usuario)
     UpToDate(bool),
     /// El instalador ya está descargado y verificado, listo para ejecutar
@@ -43,30 +42,30 @@ pub fn take_events() -> Vec<UpdateEvent> {
     EVENTS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
 }
 
-/// Valor de una clave JSON simple: {"clave": "valor", ...}
-fn value_after(json: &str, key: &str) -> Option<String> {
-    let rest = &json[json.find(key)? + key.len()..];
-    let start = rest.find('"')?;
-    let tail = &rest[start + 1..];
-    Some(tail[..tail.find('"')?].to_string())
-}
-
 /// URL y SHA-256 del instalador (FoxyPlayer-Setup-*.exe) dentro del JSON del release.
-fn setup_asset(json: &str) -> Option<(String, Option<String>)> {
+/// GitHub pone `digest` antes o después de `browser_download_url` según el serializador.
+fn setup_asset(json: &str) -> Option<(String, String)> {
     let mut from = 0;
     while let Some(rel) = json[from..].find("\"browser_download_url\"") {
         let pos = from + rel;
         let rest = &json[pos..];
-        let url = value_after(rest, "\"browser_download_url\"")?;
+        let url = tools::value_after(rest, "\"browser_download_url\"")?;
         if url.contains("FoxyPlayer-Setup-") && url.ends_with(".exe") {
-            let digest = value_after(rest, "\"digest\"")
-                .map(|d| d.trim_start_matches("sha256:").to_string())
-                .filter(|d| !d.is_empty());
+            let digest = digest_near(json, pos)?;
             return Some((url, digest));
         }
         from = pos + 24;
     }
     None
+}
+
+fn digest_near(json: &str, url_pos: usize) -> Option<String> {
+    let before = &json[url_pos.saturating_sub(800)..url_pos];
+    if let Some(i) = before.rfind("\"digest\"") {
+        return tools::parse_sha256(&tools::value_after(&before[i..], "\"digest\"")?);
+    }
+    let after_end = (url_pos + 400).min(json.len());
+    tools::parse_sha256(&tools::value_after(&json[url_pos..after_end], "\"digest\"")?)
 }
 
 fn version_nums(v: &str) -> Vec<u64> {
@@ -89,20 +88,13 @@ fn is_newer(tag: &str, current: &str) -> bool {
 }
 
 /// Último release de GitHub: Some si es más nuevo que esta compilación.
-fn latest() -> Result<Option<(String, String, Option<String>)>, String> {
-    let json = tools::run(
-        Command::new("curl.exe").args([
-            "-L", "--fail", "--silent", "--show-error",
-            "-H", "User-Agent: FoxyPlayer",
-            "-H", "Accept: application/vnd.github+json",
-            API_URL,
-        ]),
-    )?;
-    let tag = value_after(&json, "\"tag_name\"").ok_or("la respuesta de GitHub no trae versión")?;
+fn latest() -> Result<Option<(String, String, String)>, String> {
+    let json = tools::github_json(API_URL)?;
+    let tag = tools::value_after(&json, "\"tag_name\"").ok_or("la respuesta de GitHub no trae versión")?;
     if !is_newer(&tag, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    let (url, digest) = setup_asset(&json).ok_or("el release no trae el instalador")?;
+    let (url, digest) = setup_asset(&json).ok_or("el release no trae el instalador con SHA-256")?;
     Ok(Some((tag.trim_start_matches('v').to_string(), url, digest)))
 }
 
@@ -126,33 +118,21 @@ pub fn check_in_background(manual: bool) {
     });
 }
 
-fn sha256_ok(path: &Path, expected: &str) -> Result<(), String> {
-    let out = tools::run(Command::new("certutil").args(["-hashfile"]).arg(path).arg("SHA256"))?;
-    let compact: String = out.chars().filter(|c| c.is_ascii_hexdigit()).collect::<String>().to_lowercase();
-    if compact.contains(&expected.to_lowercase()) {
-        Ok(())
-    } else {
-        Err("el instalador descargado no coincide con el SHA-256 publicado".into())
-    }
-}
-
 /// Descarga el instalador en segundo plano y, si el SHA-256 coincide, avisa
 /// con Ready para que la UI lo ejecute y salga.
-pub fn install_in_background(version: &str, url: &str, digest: Option<&str>) {
+pub fn install_in_background(version: &str, url: &str, digest: &str) {
     if BUSY.swap(true, Ordering::SeqCst) {
         push(UpdateEvent::Failed("Ya hay una descarga en curso".into(), true));
         return;
     }
-    let (version, url, digest) = (version.to_string(), url.to_string(), digest.map(str::to_string));
+    let (version, url, digest) = (version.to_string(), url.to_string(), digest.to_string());
     std::thread::spawn(move || {
         let dest = std::env::temp_dir().join(format!("FoxyPlayer-Setup-{version}.exe"));
         let result = tools::download(&url, &dest).and_then(|()| {
-            if let Some(expected) = &digest {
-                sha256_ok(&dest, expected).map_err(|e| {
-                    let _ = std::fs::remove_file(&dest);
-                    e
-                })?;
-            }
+            tools::sha256_ok(&dest, &digest).map_err(|e| {
+                let _ = std::fs::remove_file(&dest);
+                e
+            })?;
             Ok(dest)
         });
         BUSY.store(false, Ordering::SeqCst);
@@ -177,10 +157,24 @@ mod tests {
 
     #[test]
     fn extrae_tag_y_asset() {
-        let json = r#"{"tag_name": "v0.11.0", "assets": [{"name": "x.zip", "browser_download_url": "https://e/x.zip"}, {"name": "FoxyPlayer-Setup-0.11.0.exe", "browser_download_url": "https://e/FoxyPlayer-Setup-0.11.0.exe", "digest": "sha256:abc123"}]}"#;
-        assert_eq!(value_after(json, "\"tag_name\"").as_deref(), Some("v0.11.0"));
+        let json = r#"{"tag_name": "v0.11.0", "assets": [{"name": "x.zip", "browser_download_url": "https://e/x.zip"}, {"name": "FoxyPlayer-Setup-0.11.0.exe", "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "browser_download_url": "https://e/FoxyPlayer-Setup-0.11.0.exe"}]}"#;
+        assert_eq!(tools::value_after(json, "\"tag_name\"").as_deref(), Some("v0.11.0"));
         let (url, digest) = setup_asset(json).unwrap();
         assert!(url.ends_with("FoxyPlayer-Setup-0.11.0.exe"));
-        assert_eq!(digest.as_deref(), Some("abc123"));
+        assert_eq!(digest, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     }
+
+    #[test]
+    fn extrae_digest_aunque_vaya_despues_de_la_url() {
+        let json = r#"{"browser_download_url":"https://e/FoxyPlayer-Setup-0.12.0.exe","digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#;
+        let (_, digest) = setup_asset(json).unwrap();
+        assert_eq!(digest, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    }
+
+    #[test]
+    fn rechaza_instalador_sin_sha256() {
+        let json = r#"{"assets":[{"browser_download_url":"https://e/FoxyPlayer-Setup-0.11.0.exe"}]}"#;
+        assert!(setup_asset(json).is_none());
+    }
+
 }
